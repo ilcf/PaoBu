@@ -15,7 +15,7 @@ android {
         minSdk = 26
         targetSdk = 35
         versionCode = runNumber
-        versionName = "0.1.$runNumber"
+        versionName = "0.2.$runNumber"
     }
 
     // 固定签名：每次自动打包的 APK 签名一致，可以直接覆盖安装
@@ -41,6 +41,9 @@ android {
     }
     buildFeatures {
         compose = true
+    }
+    androidResources {
+        noCompress += listOf("pcm")
     }
 }
 

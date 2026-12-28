@@ -1,7 +1,7 @@
 <resources>
     <style name="Theme.PaoBu" parent="android:Theme.Material.NoActionBar">
-        <item name="android:windowBackground">#FF0F141A</item>
-        <item name="android:statusBarColor">#FF0F141A</item>
-        <item name="android:navigationBarColor">#FF0F141A</item>
+        <item name="android:windowBackground">#FF0E1413</item>
+        <item name="android:statusBarColor">#FF0E1413</item>
+        <item name="android:navigationBarColor">#FF0E1413</item>
     </style>
 </resources>

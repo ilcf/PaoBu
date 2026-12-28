@@ -21,7 +21,7 @@ data class RunConfig(
     val cadence: Int = 178,
     val metronome: Boolean = true,
     val metroVol: Int = 70,
-    val sound: Int = 0,              // 0 清脆 1 柔和
+    val sound: Int = 0,              // 节拍音色 0–3
     val voice: Boolean = true,
     val kmAnnounce: Boolean = true,
     val intervalSec: Int = 0,        // 定时播报当前配速，0 = 关
@@ -43,7 +43,7 @@ object Prefs {
             cadence = p.getInt("cadence", d.cadence),
             metronome = p.getBoolean("metronome", d.metronome),
             metroVol = p.getInt("metroVol", d.metroVol),
-            sound = p.getInt("sound", d.sound),
+            sound = p.getInt("sound", d.sound).coerceIn(0, 3),
             voice = p.getBoolean("voice", d.voice),
             kmAnnounce = p.getBoolean("kmAnnounce", d.kmAnnounce),
             intervalSec = p.getInt("intervalSec", d.intervalSec),
@@ -129,7 +129,7 @@ fun fmtClock(sec: Double): String {
 
 fun fmtPace(sec: Double?): String = if (sec == null || sec.isNaN() || sec <= 0 || sec > 1800) "--" else fmtClock(sec)
 
-/** 语音用：4分37秒 / 1小时2分5秒 */
+/** 语音文字用：4分37秒 / 1小时2分5秒 */
 fun sayDur(sec: Double): String {
     val s = sec.roundToInt().coerceAtLeast(0)
     val h = s / 3600
@@ -137,7 +137,7 @@ fun sayDur(sec: Double): String {
     val ss = s % 60
     val sb = StringBuilder()
     if (h > 0) sb.append("${h}小时")
-    if (m > 0 || h > 0) sb.append("${m}分")
+    if (m > 0) sb.append("${m}分")
     if (ss > 0 || sb.isEmpty()) sb.append("${ss}秒")
     return sb.toString()
 }
@@ -172,6 +172,7 @@ data class RunSnapshot(
     val targetPace: Double = 0.0,
     val splits: List<Split> = emptyList(),
     val gpsAcc: Float? = null,
+    val gpsLost: Boolean = false,
     val hasStepSensor: Boolean = true
 )
 

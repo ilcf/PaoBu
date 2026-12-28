@@ -67,6 +67,8 @@ class RunService : Service(), SensorEventListener {
     private var lastLat = Double.NaN
     private var lastLon = Double.NaN
     private var lastFixRt = 0L
+    private var lastGoodFixRt = 0L
+    private var gpsLost = false
     private var distM = 0.0
     private var acc: Float? = null
     private val samples = ArrayDeque<Pair<Double, Double>>() // (用时秒, 距离米)
@@ -85,6 +87,8 @@ class RunService : Service(), SensorEventListener {
     private var lastAlert = -1000.0
     private var lastSpeak = -1000.0
     private var lastNotif = 0L
+    private var halfSaid = false
+    private var nearSaid = false
 
     private val locListener = LocationListener { onLoc(it) }
 
@@ -133,20 +137,23 @@ class RunService : Service(), SensorEventListener {
             hasCounter = sm?.registerListener(this, it, SensorManager.SENSOR_DELAY_FASTEST, 0) == true
         }
 
-        voice = Voice(this) { ok ->
-            if (cfg.voice && ok) {
-                voice?.say("开始跑步。目标${fmtKm(cfg.distKm)}公里，平均配速${sayDur(cfg.paceSec.toDouble())}，预计用时${sayDur(cfg.targetSec)}。")
+        voice = Voice(this) {
+            if (cfg.voice && voice?.ok == true) {
+                voice?.say(
+                    Utter().w("开始跑步").stop()
+                        .w("本次跑步目标").km(cfg.distKm).comma()
+                        .w("配速").dur(cfg.paceSec.toDouble()).stop()
+                )
                 lastSpeak = elapsed()
             }
         }
-        if (cfg.metronome) metro = Metronome(cfg.cadence, cfg.metroVol, cfg.sound).also { it.start() }
+        if (cfg.metronome) metro = Metronome(this, cfg.cadence, cfg.metroVol, cfg.sound).also { it.start() }
 
         startRt = SystemClock.elapsedRealtime()
+        lastGoodFixRt = startRt
         running = true
         handler.post(ticker)
     }
-
-    private fun fmtKm(d: Double): String = if (abs(d - d.roundToInt()) < 1e-6) d.roundToInt().toString() else "%.1f".format(d)
 
     private fun elapsed(): Double {
         if (frozenSec >= 0) return frozenSec
@@ -163,6 +170,11 @@ class RunService : Service(), SensorEventListener {
         if (!running) return
         if (!l.hasAccuracy() || l.accuracy > 25f) return
         val now = SystemClock.elapsedRealtime()
+        lastGoodFixRt = now
+        if (gpsLost) {
+            gpsLost = false
+            if (cfg.voice) speak(Utter().w("GPS信号已恢复"))
+        }
         val (fl, fo) = kf.process(l.latitude, l.longitude, l.accuracy, l.elapsedRealtimeNanos / 1_000_000)
         if (lastLat.isNaN()) {
             lastLat = fl; lastLon = fo; lastFixRt = now; return
@@ -176,6 +188,7 @@ class RunService : Service(), SensorEventListener {
         distM += d
         lastLat = fl; lastLon = fo; lastFixRt = now
         checkSplits()
+        checkMilestones()
         if (cfg.autoFinish && distM >= cfg.distKm * 1000) finish(manual = false)
     }
 
@@ -188,6 +201,20 @@ class RunService : Service(), SensorEventListener {
             splits.add(s)
             lastSplitCum = cum
             announceKm(s)
+        }
+    }
+
+    /** 一半 / 只剩 300 米 */
+    private fun checkMilestones() {
+        val target = cfg.distKm * 1000
+        if (!halfSaid && target >= 2000 && distM >= target / 2) {
+            halfSaid = true
+            // 一半刚好落在整公里时，整公里播报已经说过一遍，这里只补一句鼓励
+            if (cfg.voice) handler.postDelayed({ if (running) speak(Utter().w("目标已经完成一半加油加油")) }, 9000)
+        }
+        if (!nearSaid && target - distM in 1.0..300.0) {
+            nearSaid = true
+            if (cfg.voice) speak(Utter().w("即将完成目标再加把劲儿"))
         }
     }
 
@@ -219,6 +246,11 @@ class RunService : Service(), SensorEventListener {
         if (running) {
             samples.addLast(e to distM)
             while (samples.size > 2 && e - samples.first().first > 25) samples.removeFirst()
+            // GPS 超过 20 秒没有可用定位
+            if (!gpsLost && now - lastGoodFixRt > 20000 && e > 30) {
+                gpsLost = true
+                if (cfg.voice) speak(Utter().w("GPS信号丢失"))
+            }
         }
         var curPace: Double? = null
         if (samples.size >= 2) {
@@ -240,24 +272,31 @@ class RunService : Service(), SensorEventListener {
             status = when { finished -> Status.FINISHED; running -> Status.RUNNING; else -> Status.PAUSED },
             config = cfg, elapsedSec = e, distM = distM, curPace = curPace, avgPace = avgPace,
             curCad = curCad, avgCad = avgCad, steps = steps, deltaSec = delta, targetPace = target,
-            splits = splits.toList(), gpsAcc = acc, hasStepSensor = hasDetector || hasCounter
+            splits = splits.toList(), gpsAcc = acc, gpsLost = gpsLost, hasStepSensor = hasDetector || hasCounter
         )
 
         if (running) {
-            // 定时播报当前配速
+            // 定时播报当前配速（和步频）
             if (cfg.intervalSec > 0 && e - lastInterval >= cfg.intervalSec && e - lastSpeak > 8 && curPace != null) {
                 lastInterval = e
                 val diff = curPace - target
-                val verdict = when { diff > 3 -> "偏慢"; diff < -3 -> "偏快"; else -> "正好" }
-                speak("当前配速${sayDur(curPace)}，目标${sayDur(target)}，$verdict。")
+                val u = Utter().w("当前配速为").dur(curPace).comma()
+                when {
+                    diff > 3 -> u.w("低于目标配速跑快一点")
+                    diff < -3 -> u.w("超过目标配速跑慢一点")
+                    else -> u.w("和目标配速基本一致")
+                }
+                if (curCad != null && abs(curCad - cfg.cadence) > 6) {
+                    u.stop().w("当前步频").num(curCad).comma().w(if (curCad > cfg.cadence) "高于目标步频" else "低于目标步频")
+                }
+                speak(u)
             }
             // 偏离计划提醒
             if (cfg.deviationSec > 0 && delta != null && abs(delta) > cfg.deviationSec &&
                 e - lastAlert > 60 && e - lastSpeak > 10 && distM > 300
             ) {
                 lastAlert = e
-                val s = abs(delta).roundToInt()
-                speak(if (delta > 0) "落后计划${s}秒，请加快一点。" else "领先计划${s}秒，可以稍微放松，留点体力。")
+                speak(deviationUtter(delta, km))
             }
             if (now - lastNotif > 5000) {
                 lastNotif = now
@@ -266,31 +305,55 @@ class RunService : Service(), SensorEventListener {
         }
     }
 
-    private fun speak(text: String) {
+    /** 剩余距离要用什么配速才能刚好达成目标 */
+    private fun requiredPace(km: Double): Double? {
+        val remainKm = cfg.distKm - km
+        if (remainKm < 0.2) return null
+        val remainSec = cfg.targetSec - elapsed()
+        val p = remainSec / remainKm
+        return if (p in 150.0..900.0) p else null
+    }
+
+    private fun deviationUtter(delta: Double, km: Double): Utter {
+        val s = abs(delta).roundToInt()
+        val need = requiredPace(km)
+        return if (delta > 0) {
+            val u = Utter().w("你已经落后").secs(s).comma().w("加油跑快一点")
+            if (need != null) u.stop().w("建议配速控制在").dur(need)
+            u.stop()
+        } else {
+            if (need != null) Utter().w("你已经领先").secs(s).stop()
+                .w("配速偏快可以适当调整自己节奏后面里程只需").dur(need).w("的配速就能完成目标")
+            else Utter().w("你已经领先").secs(s).comma().w("适当放松跑慢一点")
+        }
+    }
+
+    private fun speak(u: Utter) {
         lastSpeak = elapsed()
-        if (cfg.voice) voice?.say(text) else voice?.beep()
+        if (cfg.voice) voice?.say(u) else voice?.beep()
     }
 
     private fun announceKm(s: Split) {
         if (!cfg.kmAnnounce) { voice?.beep(); return }
         val d = s.cumSec - s.planCumSec
-        val sb = StringBuilder("第${s.km}公里，用时${sayDur(s.sec)}。")
+        val u = Utter().sfx("ding").w("你已经跑步").km(s.km.toDouble()).comma()
+            .w("最近一公里用时").dur(s.sec).stop()
         val ds = abs(d).roundToInt()
-        sb.append(
-            when {
-                ds <= 2 -> "正好在计划上。"
-                d > 0 -> "比计划慢${ds}秒。"
-                else -> "比计划快${ds}秒。"
-            }
-        )
+        when {
+            ds <= 2 -> u.w("和目标配速基本一致").stop()
+            d > 0 -> u.w("你已经落后").secs(ds).stop()
+            else -> u.w("你已经领先").secs(ds).stop()
+        }
         val remainKm = cfg.distKm - s.km
         if (remainKm > 0.05) {
-            val nextPace = planPaceAt(plan, s.km + 0.01)
-            if (remainKm <= 1.0 + 1e-6) sb.append("最后${if (remainKm >= 0.999) "一公里" else "${(remainKm * 1000).roundToInt()}米"}，目标${sayDur(nextPace)}，加油！")
-            else sb.append("下一公里目标${sayDur(nextPace)}。")
+            if (remainKm <= 1.0 + 1e-6) u.w("最后一公里加油吧")
+            else {
+                val next = requiredPace(s.km.toDouble()) ?: planPaceAt(plan, s.km + 0.01)
+                u.w("建议配速控制在").dur(next).stop()
+            }
         }
         lastAlert = elapsed() // 刚报过，偏离提醒顺延
-        speak(sb.toString())
+        speak(u)
     }
 
     /* ---------- 暂停 / 继续 / 结束 ---------- */
@@ -300,7 +363,7 @@ class RunService : Service(), SensorEventListener {
         running = false
         pauseAt = SystemClock.elapsedRealtime()
         metro?.pause()
-        if (cfg.voice) voice?.say("已暂停", flush = true)
+        if (cfg.voice) voice?.say(Utter().w("运动已暂停"), flush = true)
         tick(); updateNotif()
     }
 
@@ -310,10 +373,11 @@ class RunService : Service(), SensorEventListener {
         pauseAt = 0L
         running = true
         lastLat = Double.NaN
+        lastGoodFixRt = SystemClock.elapsedRealtime()
         kf.reset()
         samples.clear()
         metro?.resume()
-        if (cfg.voice) voice?.say("继续跑步", flush = true)
+        if (cfg.voice) voice?.say(Utter().w("运动已恢复"), flush = true)
         tick(); updateNotif()
     }
 
@@ -341,19 +405,22 @@ class RunService : Service(), SensorEventListener {
         )
         handler.removeCallbacks(ticker)
 
-        val sb = StringBuilder(if (manual) "跑步结束。" else "完成${fmtKm(cfg.distKm)}公里！")
-        sb.append("总距离${"%.2f".format(distM / 1000)}公里，用时${sayDur(frozen)}")
-        if (avgPace != null) sb.append("，平均配速${sayDur(avgPace)}")
-        if (avgCad != null) sb.append("，平均步频${avgCad}")
-        sb.append("。")
+        val u = Utter()
+        if (!manual) u.sfx("dingdong").w("完成目标").stop()
+        u.w("你已经跑步").km(distM / 1000).comma().w("时长").dur(frozen)
+        if (avgPace != null) u.comma().w("平均配速").dur(avgPace)
+        if (avgCad != null && avgCad in 100..250) u.comma().w("步频").num(avgCad)
+        u.stop()
         if (!manual) {
             val d = frozen - cfg.targetSec
-            sb.append(if (d <= 0) "比目标快${sayDur(-d)}，太棒了！" else "比目标慢${sayDur(d)}，下次继续。")
+            if (d <= 0) u.w("超过目标成绩").dur(-d).comma().w("太棒了").stop()
+            else u.w("距离目标成绩还差").dur(d).stop()
         }
-        if (cfg.voice) voice?.say(sb.toString(), flush = true) else voice?.beep()
+        u.w(if (manual) "运动结束放松一下吧" else "运动结束赶快拉伸一下吧")
+        if (cfg.voice) voice?.say(u, flush = true) else voice?.beep()
 
         getSystemService(NotificationManager::class.java).notify(NID, buildNotif("已结束 · ${"%.2f".format(distM / 1000)} km · ${fmtClock(frozen)}"))
-        handler.postDelayed({ stopSelf() }, 20000)
+        handler.postDelayed({ stopSelf() }, 30000)
     }
 
     override fun onDestroy() {
